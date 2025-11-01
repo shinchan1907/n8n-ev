@@ -1,0 +1,348 @@
+services:
+  # PostgreSQL Database for Evolution API
+  evolution-postgres:
+    image: postgres:15-alpine
+    container_name: evolution-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${EVOLUTION_DB_NAME:-evolution}
+      POSTGRES_USER: ${EVOLUTION_DB_USER:-evolution}
+      POSTGRES_PASSWORD: ${EVOLUTION_DB_PASSWORD}
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - evolution-postgres-data:/var/lib/postgresql/data
+    networks:
+      - evolution-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${EVOLUTION_DB_USER:-evolution}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 2G
+        reservations:
+          cpus: '0.5'
+          memory: 512M
+    security_opt:
+      - no-new-privileges:true
+    command: >
+      postgres
+      -c shared_buffers=256MB
+      -c max_connections=200
+      -c effective_cache_size=1GB
+      -c maintenance_work_mem=128MB
+      -c checkpoint_completion_target=0.9
+      -c wal_buffers=16MB
+      -c default_statistics_target=100
+      -c random_page_cost=1.1
+      -c effective_io_concurrency=200
+      -c work_mem=4MB
+      -c min_wal_size=1GB
+      -c max_wal_size=4GB
+
+  # Redis for Evolution API
+  evolution-redis:
+    image: redis:7-alpine
+    container_name: evolution-redis
+    restart: unless-stopped
+    volumes:
+      - evolution-redis-data:/data
+      - ./redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
+    networks:
+      - evolution-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 512M
+        reservations:
+          cpus: '0.25'
+          memory: 128M
+    security_opt:
+      - no-new-privileges:true
+    command: redis-server /usr/local/etc/redis/redis.conf
+
+  # RabbitMQ for Evolution API
+  evolution-rabbitmq:
+    image: rabbitmq:3-management-alpine
+    container_name: evolution-rabbitmq
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-admin}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD}
+      RABBITMQ_DEFAULT_VHOST: /
+      RABBITMQ_VM_MEMORY_HIGH_WATERMARK: 0.5
+      RABBITMQ_DISK_FREE_LIMIT: 2GB
+      RABBITMQ_LOGS: /var/log/rabbitmq/rabbitmq.log
+    volumes:
+      - evolution-rabbitmq-data:/var/lib/rabbitmq
+      - evolution-rabbitmq-logs:/var/log/rabbitmq
+    networks:
+      - evolution-network
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 40s
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 1G
+        reservations:
+          cpus: '0.5'
+          memory: 256M
+    security_opt:
+      - no-new-privileges:true
+
+  # Evolution API
+  evolution-api:
+    image: atendai/evolution-api:latest
+    container_name: evolution-api
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      # Database
+      DATABASE_ENABLED: "true"
+      DATABASE_PROVIDER: postgresql
+      DATABASE_NAME: ${EVOLUTION_DB_NAME:-evolution}
+      DATABASE_USERNAME: ${EVOLUTION_DB_USER:-evolution}
+      DATABASE_PASSWORD: ${EVOLUTION_DB_PASSWORD}
+      DATABASE_HOST: evolution-postgres
+      DATABASE_PORT: 5432
+
+      # Redis
+      REDIS_ENABLED: "true"
+      REDIS_URI: redis://evolution-redis:6379
+      REDIS_PREFIX_KEY: "evolution"
+
+      # RabbitMQ
+      RABBITMQ_ENABLED: "true"
+      RABBITMQ_URI: amqp://${RABBITMQ_USER:-admin}:${RABBITMQ_PASSWORD}@evolution-rabbitmq:5672
+      RABBITMQ_PREFIXKEY: "evolution"
+
+      # API Configuration
+      CONFIG_SESSION_PHONE_CLIENT: Evolution API
+      CONFIG_SESSION_PHONE_NAME: Evolution
+      AUTHENTICATION_API_KEY: ${EVOLUTION_API_KEY}
+      AUTHENTICATION_EXPOSE_IN_FETCH_INSTANCES: "true"
+      AUTHENTICATION_TYPE: apikey
+      CONFIG_SESSION_REJECT_CALLS: "false"
+      CONFIG_SESSION_REJECT_CALLS_WEBHOOK: ""
+      CONFIG_SESSION_EVENT_PRESENCE: true
+      CONFIG_SESSION_MARK_MESSAGE_READ: true
+      CONFIG_SESSION_SYNC_FULL_SYNC: true
+      QRCODE_LIMIT: 30
+
+      # Server Configuration
+      SERVER_URL: ${EVOLUTION_SERVER_URL:-https://wa.bytenex.io}
+      SERVER_PORT: 8080
+      SERVER_TYPE: https
+      WEBHOOK_GLOBAL_ENABLED: false
+      WEBHOOK_GLOBAL_URL: ""
+      WEBHOOK_GLOBAL_WEBHOOK_BY_EVENTS: false
+
+      # CORS
+      CORS_ENABLED: "true"
+      CORS_CREDENTIAL: "true"
+      CORS_ORIGIN: "*"
+
+      # Production Settings
+      AUTHENTICATION_SAVE_INSTANCE: true
+      AUTHENTICATION_SAVE_MEDIAS: true
+      LOGS_LEVEL: INFO
+      LOGS_COLOR: true
+      LOGS_BAILEYS: fatal
+      DEL_INSTANCE: true
+      DEL_TEMP_INSTANCES: true
+    volumes:
+      - evolution-store:/evolution/store
+      - evolution-instances:/evolution/instances
+      - evolution-logs:/evolution/logs
+    depends_on:
+      evolution-postgres:
+        condition: service_healthy
+      evolution-redis:
+        condition: service_healthy
+      evolution-rabbitmq:
+        condition: service_healthy
+    networks:
+      - evolution-network
+      - shared-network
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8080"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    deploy:
+      resources:
+        limits:
+          cpus: '2.0'
+          memory: 4G
+        reservations:
+          cpus: '1.0'
+          memory: 1G
+    security_opt:
+      - no-new-privileges:true
+
+  # n8n
+  n8n:
+    image: n8nio/n8n:latest
+    container_name: n8n
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      - N8N_BASIC_AUTH_ACTIVE=${N8N_BASIC_AUTH_ACTIVE:-false}
+      - N8N_BASIC_AUTH_USER=${N8N_BASIC_AUTH_USER}
+      - N8N_BASIC_AUTH_PASSWORD=${N8N_BASIC_AUTH_PASSWORD}
+      - N8N_HOST=${N8N_HOST:-n8n.bytenex.io}
+      - N8N_PORT=5678
+      - N8N_PROTOCOL=https
+      - WEBHOOK_URL=https://n8n.bytenex.io/
+      - GENERIC_TIMEZONE=${TIMEZONE:-America/New_York}
+      - EXECUTIONS_PROCESS=main
+      - N8N_ENCRYPTION_KEY=${N8N_ENCRYPTION_KEY}
+      - DB_TYPE=postgresdb
+      - DB_POSTGRESDB_HOST=n8n-postgres
+      - DB_POSTGRESDB_DATABASE=${N8N_DB_NAME:-n8n}
+      - DB_POSTGRESDB_USER=${N8N_DB_USER:-n8n}
+      - DB_POSTGRESDB_PASSWORD=${N8N_DB_PASSWORD}
+      - N8N_LOG_LEVEL=info
+      - N8N_LOG_OUTPUT=console
+      - N8N_DIAGNOSTICS_ENABLED=false
+      - EXECUTIONS_TIMEOUT=3600
+      - EXECUTIONS_TIMEOUT_MAX=7200
+      - N8N_VERSION_NOTIFICATIONS_ENABLED=true
+      - N8N_METRICS=true
+    volumes:
+      - n8n-data:/home/node/.n8n
+    depends_on:
+      n8n-postgres:
+        condition: service_healthy
+    networks:
+      - n8n-network
+      - shared-network
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:5678/healthz"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    deploy:
+      resources:
+        limits:
+          cpus: '2.0'
+          memory: 4G
+        reservations:
+          cpus: '1.0'
+          memory: 1G
+    security_opt:
+      - no-new-privileges:true
+
+  # PostgreSQL Database for n8n
+  n8n-postgres:
+    image: postgres:15-alpine
+    container_name: n8n-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${N8N_DB_NAME:-n8n}
+      POSTGRES_USER: ${N8N_DB_USER:-n8n}
+      POSTGRES_PASSWORD: ${N8N_DB_PASSWORD}
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - n8n-postgres-data:/var/lib/postgresql/data
+    networks:
+      - n8n-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${N8N_DB_USER:-n8n}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 2G
+        reservations:
+          cpus: '0.5'
+          memory: 512M
+    security_opt:
+      - no-new-privileges:true
+    command: >
+      postgres
+      -c shared_buffers=256MB
+      -c max_connections=200
+      -c effective_cache_size=1GB
+      -c maintenance_work_mem=128MB
+      -c checkpoint_completion_target=0.9
+      -c wal_buffers=16MB
+      -c default_statistics_target=100
+      -c random_page_cost=1.1
+      -c effective_io_concurrency=200
+      -c work_mem=4MB
+      -c min_wal_size=1GB
+      -c max_wal_size=4GB
+
+  # Nginx Reverse Proxy
+  nginx:
+    image: nginx:alpine
+    container_name: nginx-proxy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/conf.d:/etc/nginx/conf.d:ro
+      - ./nginx/logs:/var/log/nginx
+    depends_on:
+      evolution-api:
+        condition: service_healthy
+      n8n:
+        condition: service_healthy
+    networks:
+      - shared-network
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 512M
+        reservations:
+          cpus: '0.25'
+          memory: 128M
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  evolution-postgres-data:
+  evolution-redis-data:
+  evolution-rabbitmq-data:
+  evolution-rabbitmq-logs:
+  evolution-store:
+  evolution-instances:
+  evolution-logs:
+  n8n-postgres-data:
+  n8n-data:
+
+networks:
+  evolution-network:
+    driver: bridge
+  n8n-network:
+    driver: bridge
+  shared-network:
+    driver: bridge
+
